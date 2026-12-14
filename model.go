@@ -17,11 +17,12 @@ type User struct {
 	Password string   `json:"-"`
 }
 type Guide struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	Tags      map[string]string `json:"tags"`
-	Non       []string          `json:"non"`
-	Relations map[string]string `json:"relations"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Tags        map[string]string `json:"tags"`
+	Non         []string          `json:"non"`
+	Relations   map[string]string `json:"relations"`
+	Definitions map[string]string `json:"definitions,omitempty"`
 }
 type Task struct {
 	ID          string `json:"id"`
@@ -78,19 +79,22 @@ type Element struct {
 	OriginElement string   `json:"originElement,omitempty"`
 }
 type Graph struct {
-	ID       string    `json:"id"`
-	Document string    `json:"document"`
-	Owner    string    `json:"owner"`
-	Space    string    `json:"space"`
-	Status   string    `json:"status"`
-	Revision int       `json:"revision"`
-	Text     string    `json:"text"`
-	Guide    string    `json:"guide"`
-	Elements []Element `json:"elements"`
-	Note     string    `json:"note"`
-	Updated  string    `json:"updated"`
-	Source   string    `json:"source"`
-	Origins  []string  `json:"origins,omitempty"`
+	ID            string    `json:"id"`
+	Document      string    `json:"document"`
+	Owner         string    `json:"owner"`
+	Space         string    `json:"space"`
+	Status        string    `json:"status"`
+	Revision      int       `json:"revision"`
+	Text          string    `json:"text"`
+	Guide         string    `json:"guide"`
+	Elements      []Element `json:"elements"`
+	Note          string    `json:"note"`
+	Updated       string    `json:"updated"`
+	Source        string    `json:"source"`
+	Origins       []string  `json:"origins,omitempty"`
+	TaskID        string    `json:"taskId,omitempty"`
+	DocumentTitle string    `json:"documentTitle,omitempty"`
+	Candidates    []string  `json:"candidates,omitempty"`
 }
 type Practice struct {
 	ID          string       `json:"id"`
@@ -421,10 +425,92 @@ func validate(g *Graph, guide *Guide, strict bool) error {
 	}
 	return nil
 }
+func validateGuide(g *Guide) error {
+	if strings.TrimSpace(g.ID) == "" || len(g.ID) > 128 || strings.ContainsAny(g.ID, ":/\\") || strings.TrimSpace(g.Name) == "" {
+		return fmt.Errorf("指南版本标识或名称无效")
+	}
+	for _, k := range []string{"SF", "GF", "SM", "GM", "GM-L", "GM-I", "GM-U", "GM-M", "GM-O", "SM-C"} {
+		if strings.TrimSpace(g.Tags[k]) == "" {
+			return fmt.Errorf("缺少标签：%s", k)
+		}
+	}
+	if _, ok := g.Tags["GM-C"]; ok {
+		return fmt.Errorf("新版合同及合同解释应为 SM-C")
+	}
+	for k, v := range g.Tags {
+		if k == "" || len(k) > 80 || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("标签代码或定义无效")
+		}
+		if i := strings.Index(k, "-"); i >= 0 && g.Tags[k[:i]] == "" {
+			return fmt.Errorf("次标签 %s 缺少主标签", k)
+		}
+	}
+	for _, k := range []string{"S", "A", "J", "M", "I"} {
+		if strings.TrimSpace(g.Relations[k]) == "" {
+			return fmt.Errorf("缺少关系：%s", k)
+		}
+	}
+	if len(g.Relations) != 5 {
+		return fmt.Errorf("当前模型支持 S/A/J/M/I 五种关系语义")
+	}
+	seen := map[string]bool{}
+	for _, v := range g.Non {
+		if strings.TrimSpace(v) == "" || seen[v] {
+			return fmt.Errorf("非命题分类为空或重复")
+		}
+		seen[v] = true
+	}
+	for _, v := range defaultGuide().Non {
+		if !seen[v] {
+			return fmt.Errorf("缺少非命题分类：%s", v)
+		}
+	}
+	return nil
+}
+func (s *State) annotateProvenance(g *Graph) {
+	if g.Space == "research" || g.Space == "review" {
+		if d := s.doc(g.Document); d != nil {
+			g.TaskID = d.Task
+			g.DocumentTitle = d.Title
+			if g.Space == "review" && g.Status == "FINAL" && len(g.Candidates) == 0 {
+				for _, a := range s.Graphs {
+					if a.Document == d.ID && a.Space == "research" && a.Status == "SUBMITTED" {
+						g.Candidates = append(g.Candidates, a.ID)
+					}
+				}
+			}
+		}
+	}
+}
 func defaultGuide() Guide {
-	return Guide{ID: "v1.2", Name: "法律论证标注指南 · v1.2", Tags: map[string]string{"SF": "个别事实判断", "GF": "一般事实判断", "SM": "个别规范判断", "GM": "一般规范判断", "GM-L": "法律条文", "GM-I": "法律解释", "GM-U": "习惯与行业惯例", "GM-M": "道德与价值观念", "GM-O": "其他规范判断", "SM-C": "合同及合同解释"}, Non: []string{"争议焦点", "态度声明", "总结性陈述", "判决依据", "判决结果", "其他非论证成分"}, Relations: map[string]string{"S": "支持", "A": "反对", "J": "组合", "M": "匹配", "I": "同一"}}
+	return Guide{ID: "v1.2", Name: "法律论证标注指南 · v1.2", Tags: map[string]string{"SF": "个别事实判断", "GF": "一般事实判断", "SM": "个别规范判断", "GM": "一般规范判断", "GM-L": "法律条文", "GM-I": "法律解释", "GM-U": "习惯与行业惯例", "GM-M": "道德与价值观念", "GM-O": "其他规范判断", "SM-C": "合同及合同解释"}, Non: []string{"争议焦点", "态度声明", "总结性陈述", "判决依据", "判决结果", "其他非论证成分"}, Relations: map[string]string{"S": "支持", "A": "反对", "J": "组合", "M": "匹配", "I": "同一"}, Definitions: defaultDefinitions()}
 }
 
+func defaultDefinitions() map[string]string {
+	return map[string]string{
+		"SF":      "关于本案个别对象的事实判断，例如已提供劳务、欠付报酬。",
+		"GF":      "可以适用于多个案件的经验法则、社会常识或行业知识。",
+		"SM":      "针对本案主体的法律评价或规范性判断。合同及合同解释使用 SM-C。",
+		"GM":      "可重复适用的一般规范依据；正式提交需填写次标签。",
+		"GM-L":    "权威法源规范性文件的原样引用。",
+		"GM-I":    "解释法条的含义、适用范围或条件。",
+		"GM-U":    "交易习惯、行业通行规则。",
+		"GM-M":    "基于道德、价值或原则的判断。",
+		"GM-O":    "无法稳定归入其他一般规范类型的判断。",
+		"SM-C":    "本案合同条款及其含义的判断。",
+		"争议焦点":    "法院对争议问题的概括，通常表现为待判断的问题。",
+		"态度声明":    "不含实质判断内容的法院态度声明。",
+		"总结性陈述":   "说理末尾的总结性表达。",
+		"判决依据":    "最终判决所依赖的法律依据部分。",
+		"判决结果":    "裁判主文或裁定内容。",
+		"其他非论证成分": "不属于前五类的其他非论证文本。",
+		"S":       "一个命题、组合或匹配指向被支持命题；实心圆有向边。独立支持分别建 S。",
+		"A":       "一个来源指向被反对命题或支持关系；空心圆有向边。",
+		"J":       "至少两个命题或匹配关系共同组成合取结构；带加号圆节点，无向连线。",
+		"M":       "个别判断（或组合）与一般判断的匹配；加号圆有向边，个别指向一般。",
+		"I":       "至少两个等义命题；矩形框内使用斜线分隔序号，不合并数据库对象。",
+	}
+}
 func copyElements(src []Element) []Element {
 	out := append([]Element{}, src...)
 	ids := map[string]string{}

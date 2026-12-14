@@ -1,0 +1,11 @@
+.git
+data
+backups
+*.exe
+legalstudio
+node_modules
+docs
+tests
+.env
+.env.local
+*.db*

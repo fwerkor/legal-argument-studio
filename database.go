@@ -92,6 +92,9 @@ func sqlFor(d, q string) string {
 		if strings.HasPrefix(q, "INSERT OR IGNORE INTO original_files") {
 			q = strings.Replace(q, "INSERT OR IGNORE", "INSERT", 1) + " ON DUPLICATE KEY UPDATE document_id=VALUES(document_id)"
 		}
+		if strings.HasPrefix(q, "INSERT OR IGNORE INTO export_leases") {
+			q = strings.Replace(q, "INSERT OR IGNORE", "INSERT", 1) + " ON DUPLICATE KEY UPDATE id=VALUES(id)"
+		}
 		if strings.HasPrefix(q, "INSERT OR IGNORE INTO assignments") {
 			q = strings.Replace(q, "INSERT OR IGNORE", "INSERT", 1) + " ON DUPLICATE KEY UPDATE role=VALUES(role)"
 		}

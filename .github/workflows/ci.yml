@@ -65,3 +65,31 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -count=1 -v ./...
+  browser:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, msedge]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install playwright==1.51.0
+      - run: python -m playwright install --with-deps ${{ matrix.browser }}
+      - run: go build -o /tmp/legalstudio .
+      - name: Browser workflow
+        env:
+          LEGALSTUDIO_BROWSER: ${{ matrix.browser }}
+        run: |
+          /tmp/legalstudio -demo -addr 127.0.0.1:18767 -db /tmp/legalstudio-ci.db >/tmp/studio.log 2>&1 &
+          trap 'kill $! || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18767/api/health; then break; fi
+            sleep 1
+          done
+          python tests/browser_smoke.py

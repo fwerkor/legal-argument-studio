@@ -15,6 +15,7 @@ PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, name TEXT NOT NULL, roles TEXT NOT NULL, password_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS guidelines(id TEXT PRIMARY KEY, name TEXT NOT NULL, tags TEXT NOT NULL, nonpropositions TEXT NOT NULL, relations TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS guideline_details(id TEXT PRIMARY KEY, definitions TEXT NOT NULL, FOREIGN KEY(id) REFERENCES guidelines(id));
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES accounts(id), guide_id TEXT NOT NULL REFERENCES guidelines(id), name TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('DRAFT','ACTIVE','SEALED')), created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), title TEXT NOT NULL, case_no TEXT NOT NULL, category TEXT NOT NULL, original_text TEXT NOT NULL, working_text TEXT NOT NULL, source TEXT NOT NULL, confirmed INTEGER NOT NULL, final_graph_id TEXT NOT NULL, metadata TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS original_files(document_id TEXT PRIMARY KEY REFERENCES documents(id), data BLOB NOT NULL);
@@ -28,7 +29,9 @@ CREATE TABLE IF NOT EXISTS argument_elements(graph_id TEXT NOT NULL REFERENCES g
 CREATE TABLE IF NOT EXISTS relation_members(graph_id TEXT NOT NULL, relation_id TEXT NOT NULL, target_id TEXT NOT NULL, role TEXT NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY(graph_id,relation_id,target_id), FOREIGN KEY(graph_id,relation_id) REFERENCES argument_elements(graph_id,id) ON DELETE CASCADE, FOREIGN KEY(graph_id,target_id) REFERENCES argument_elements(graph_id,id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS members_target ON relation_members(graph_id,target_id);
 CREATE TABLE IF NOT EXISTS audit_log(seq INTEGER PRIMARY KEY, at TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES accounts(id), action TEXT NOT NULL, resource TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS security_events(id TEXT PRIMARY KEY, at TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS export_jobs(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES accounts(id), status TEXT NOT NULL, progress INTEGER NOT NULL, created TEXT NOT NULL, filename TEXT NOT NULL, payload TEXT NOT NULL, error TEXT NOT NULL, result BLOB);
+CREATE TABLE IF NOT EXISTS export_leases(id TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL, FOREIGN KEY(id) REFERENCES export_jobs(id) ON DELETE CASCADE);
 `
 
 func asJSON(v any) string {
@@ -204,6 +207,17 @@ func (s *Server) load() error {
 			st.Guides = append(st.Guides, x)
 			return nil
 		}},
+		{"SELECT id,definitions FROM guideline_details ORDER BY id", func(r *sql.Rows) error {
+			var id, v string
+			if e := r.Scan(&id, &v); e != nil {
+				return e
+			}
+			g := st.guide(id)
+			if g == nil {
+				return fmt.Errorf("missing guide")
+			}
+			return json.Unmarshal([]byte(v), &g.Definitions)
+		}},
 		{"SELECT id,owner_id,guide_id,name,description,status,created FROM tasks ORDER BY created,id", func(r *sql.Rows) error {
 			var x Task
 			if e := r.Scan(&x.ID, &x.Owner, &x.Guide, &x.Name, &x.Description, &x.Status, &x.Created); e != nil {
@@ -321,9 +335,16 @@ func (s *Server) load() error {
 			return e
 		}
 	}
+	for i := range st.Guides {
+		g := &st.Guides[i]
+		if g.ID == "v1.2" && len(g.Definitions) == 0 {
+			g.Definitions = defaultDefinitions()
+		}
+	}
 	return nil
 }
-func (s *Server) save() error {
+func (s *Server) save() error { return s.saveWith(nil) }
+func (s *Server) saveWith(extra func(*Transaction) error) error {
 	tx, e := s.db.Begin()
 	if e != nil {
 		return e
@@ -345,6 +366,11 @@ func (s *Server) save() error {
 		}
 		if e = exec("INSERT INTO guidelines VALUES(?,?,?,?,?)", x.ID, x.Name, asJSON(x.Tags), asJSON(x.Non), asJSON(x.Relations)); e != nil {
 			return e
+		}
+		if len(x.Definitions) > 0 {
+			if e = exec("INSERT INTO guideline_details VALUES(?,?)", x.ID, asJSON(x.Definitions)); e != nil {
+				return e
+			}
 		}
 	}
 	for _, x := range s.state.Tasks {
@@ -435,6 +461,11 @@ func (s *Server) save() error {
 			return e
 		}
 	}
+	if extra != nil {
+		if e = extra(tx); e != nil {
+			return e
+		}
+	}
 	if e = tx.Commit(); e != nil {
 		return e
 	}
@@ -447,7 +478,9 @@ func documentMeta(x Document) any {
 func practiceMeta(x Practice) any {
 	return map[string]any{"visible": x.Visible, "evaluations": x.Evaluations}
 }
-func graphMeta(x Graph) any { return map[string]any{"origins": x.Origins} }
+func graphMeta(x Graph) any {
+	return map[string]any{"origins": x.Origins, "taskId": x.TaskID, "documentTitle": x.DocumentTitle, "candidates": x.Candidates}
+}
 func elementMeta(x Element) any {
 	return map[string]any{"originGraph": x.OriginGraph, "originElement": x.OriginElement}
 }

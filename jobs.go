@@ -70,13 +70,21 @@ func (s *Server) queueExport(u *User, graph, task, name string) (ExportJob, erro
 		if guide == nil {
 			return j, fmt.Errorf("指南缺失")
 		}
+		s.state.annotateProvenance(&g)
 		inputs = append(inputs, ExportInput{g, *guide, d.Title})
 		j.GraphIDs = append(j.GraphIDs, g.ID)
 	}
 	if len(inputs) == 0 {
 		return j, fmt.Errorf("没有获授权的已发布成果")
 	}
-	if _, e := s.db.Exec("INSERT INTO export_jobs VALUES(?,?,?,?,?,?,?,?,NULL)", j.ID, j.Owner, j.Status, j.Progress, j.Created, j.Filename, asJSON(inputs), ""); e != nil {
+	s.state.Audit = append(s.state.Audit, Audit{now(), u.ID, "export/request", j.ID})
+	if e := s.saveWith(func(tx *Transaction) error {
+		if _, e := tx.Exec("INSERT INTO export_jobs VALUES(?,?,?,?,?,?,?,?,NULL)", j.ID, j.Owner, j.Status, j.Progress, j.Created, j.Filename, asJSON(inputs), ""); e != nil {
+			return e
+		}
+		_, e := tx.Exec("INSERT INTO export_leases VALUES(?,?,?,?)", j.ID, "", "", 0)
+		return e
+	}); e != nil {
 		return j, e
 	}
 	return j, nil
@@ -136,30 +144,107 @@ func (s *Server) exportDownload(u *User, id string) (string, []byte, []string, e
 	}
 	return name, blob, ids, nil
 }
-func processExport(db *Database) bool {
-	var jid, raw string
-	// Claim via a conditional update, portable to all three engines. No
-	// transaction holds a database connection while a file is being rendered.
-	e := db.QueryRow("SELECT id,payload FROM export_jobs WHERE status='PENDING' ORDER BY created,id LIMIT 1").Scan(&jid, &raw)
+
+const leaseDuration = 2 * time.Minute
+
+func leaseTime() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z") }
+func leaseDeadline() string {
+	return time.Now().UTC().Add(leaseDuration).Format("2006-01-02T15:04:05.000000000Z")
+}
+func claimExport(db *Database) (jid, raw, token string, ok bool) {
+	// Recover jobs left RUNNING by older versions or expired workers.
+	e := db.QueryRow("SELECT j.id,j.payload FROM export_jobs j LEFT JOIN export_leases l ON l.id=j.id WHERE j.status='PENDING' OR (j.status='RUNNING' AND (l.id IS NULL OR l.expires_at<?)) ORDER BY j.created,j.id LIMIT 1", leaseTime()).Scan(&jid, &raw)
 	if e == sql.ErrNoRows {
-		return false
+		return
 	}
 	if e != nil {
 		log.Printf("export select: %v", e)
-		return false
+		return
 	}
-	result, e := db.Exec("UPDATE export_jobs SET status='RUNNING',progress=5,error='' WHERE id=? AND status='PENDING'", jid)
+	tx, e := db.Begin()
 	if e != nil {
-		log.Printf("export claim: %v", e)
+		return
+	}
+	defer tx.Rollback()
+	// The same job may be selected by another worker. The lease row is the CAS.
+	if _, e = tx.Exec("INSERT OR IGNORE INTO export_leases VALUES(?,?,?,?)", jid, "", "", 0); e != nil {
+		log.Printf("export lease: %v", e)
+		return
+	}
+	token = id()
+	r, e := tx.Exec("UPDATE export_leases SET token=?,expires_at=?,attempts=attempts+1 WHERE id=? AND (token='' OR expires_at<?)", token, leaseDeadline(), jid, leaseTime())
+	if e != nil {
+		return
+	}
+	if n, e := r.RowsAffected(); e != nil || n != 1 {
+		return
+	}
+	var attempts int
+	if e = tx.QueryRow("SELECT attempts FROM export_leases WHERE id=?", jid).Scan(&attempts); e != nil {
+		return
+	}
+	if attempts > 3 {
+		_, e = tx.Exec("UPDATE export_jobs SET status='FAILED',error='导出执行超时，已达到重试上限' WHERE id=? AND status IN ('PENDING','RUNNING')", jid)
+		if e == nil {
+			_ = tx.Commit()
+		}
+		return
+	}
+	var status string
+	if e = tx.QueryRow("SELECT status FROM export_jobs WHERE id=?", jid).Scan(&status); e != nil || status != "PENDING" && status != "RUNNING" {
+		return
+	}
+	if _, e = tx.Exec("UPDATE export_jobs SET status='RUNNING',progress=5,error='' WHERE id=?", jid); e != nil {
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		return
+	}
+	ok = true
+	return
+}
+func processExport(db *Database) bool {
+	jid, raw, token, ok := claimExport(db)
+	if !ok {
 		return false
 	}
-	if n, e := result.RowsAffected(); e != nil || n != 1 {
-		return false
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				_, _ = db.Exec("UPDATE export_leases SET expires_at=? WHERE id=? AND token=?", leaseDeadline(), jid, token)
+			}
+		}
+	}()
+	finish := func(status string, progress int, errorText string, output []byte) error {
+		tx, e := db.Begin()
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		result, e := tx.Exec("UPDATE export_leases SET token='',expires_at='' WHERE id=? AND token=?", jid, token)
+		if e != nil {
+			return e
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			return fmt.Errorf("export lease lost")
+		}
+		if _, e = tx.Exec("UPDATE export_jobs SET status=?,progress=?,error=?,result=? WHERE id=?", status, progress, errorText, output, jid); e != nil {
+			return e
+		}
+		return tx.Commit()
 	}
 	func() {
 		defer func() {
 			if v := recover(); v != nil {
-				db.Exec("UPDATE export_jobs SET status='FAILED',error=? WHERE id=?", fmt.Sprint(v), jid)
+				log.Printf("export failed: %v", v)
+				_ = finish("FAILED", 0, "成果生成失败，可重新发起导出", nil)
 			}
 		}()
 		var in []ExportInput
@@ -191,7 +276,7 @@ func processExport(db *Database) bool {
 				if _, e = f.Write(b); e != nil {
 					panic(e)
 				}
-				db.Exec("UPDATE export_jobs SET progress=? WHERE id=?", 5+90*(i+1)/len(in), jid)
+				db.Exec("UPDATE export_jobs SET progress=? WHERE id=? AND EXISTS(SELECT 1 FROM export_leases WHERE id=? AND token=?)", 5+90*(i+1)/len(in), jid, jid, token)
 			}
 			f, e := z.Create("manifest.json")
 			if e != nil {
@@ -207,16 +292,14 @@ func processExport(db *Database) bool {
 			}
 			output = buf.Bytes()
 		}
-		if _, e := db.Exec("UPDATE export_jobs SET status='SUCCESS',progress=100,result=? WHERE id=?", output, jid); e != nil {
+		if e := finish("SUCCESS", 100, "", output); e != nil {
 			panic(e)
 		}
 	}()
 	return true
 }
 func workerLoop(db *Database) {
-	if _, e := db.Exec("UPDATE export_jobs SET status='PENDING',progress=0 WHERE status='RUNNING'"); e != nil {
-		log.Printf("export recovery: %v", e)
-	}
+
 	for {
 		if !processExport(db) {
 			time.Sleep(350 * time.Millisecond)

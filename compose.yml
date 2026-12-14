@@ -1,0 +1,64 @@
+# Choose exactly one profile; each profile uses its own persistent database.
+# Create a .env with LEGALSTUDIO_ADMIN_PASSWORD before first startup.
+services:
+  sqlite:
+    profiles: [sqlite]
+    build: .
+    ports: ["127.0.0.1:8765:8765"]
+    environment:
+      LEGALSTUDIO_DB_DRIVER: sqlite
+      LEGALSTUDIO_ADMIN_PASSWORD: ${LEGALSTUDIO_ADMIN_PASSWORD:-}
+    volumes: [sqlite-data:/data]
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: legalstudio
+      MYSQL_USER: studio
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  mysql-app:
+    profiles: [mysql]
+    build: .
+    ports: ["127.0.0.1:8765:8765"]
+    environment:
+      LEGALSTUDIO_DB_DRIVER: mysql
+      LEGALSTUDIO_DSN: "studio:${MYSQL_PASSWORD:-}@tcp(mysql:3306)/legalstudio?charset=utf8mb4&timeout=5s"
+      LEGALSTUDIO_ADMIN_PASSWORD: ${LEGALSTUDIO_ADMIN_PASSWORD:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+  postgres:
+    profiles: [postgresql]
+    image: postgres:16
+    environment:
+      POSTGRES_DB: legalstudio
+      POSTGRES_USER: studio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U studio -d legalstudio"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  postgres-app:
+    profiles: [postgresql]
+    build: .
+    ports: ["127.0.0.1:8765:8765"]
+    environment:
+      LEGALSTUDIO_DB_DRIVER: postgresql
+      LEGALSTUDIO_DSN: "postgres://studio:${POSTGRES_PASSWORD:-}@postgres:5432/legalstudio?sslmode=disable"
+      LEGALSTUDIO_ADMIN_PASSWORD: ${LEGALSTUDIO_ADMIN_PASSWORD:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+volumes:
+  sqlite-data:
+  mysql-data:
+  postgres-data:

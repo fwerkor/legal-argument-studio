@@ -6,6 +6,7 @@ import (
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,6 +21,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -130,12 +133,16 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 	st := &s.state
 	var backup State
 	mut := false
+	actor := ""
 	defer func() {
 		if v := recover(); v != nil {
 			if mut {
 				s.state = backup
 			}
 			if e, ok := v.(apiError); ok {
+				if actor != "" && (e.Status == 403 || e.Status == 422 || e.Status == 409) {
+					_ = s.security(actor, strings.TrimPrefix(r.URL.Path, "/api/")+"/denied", "request")
+				}
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(e.Status)
 				send(w, map[string]string{"error": e.Message})
@@ -148,7 +155,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 	}()
 	p := strings.TrimPrefix(r.URL.Path, "/api/")
 	if p == "health" {
-		send(w, map[string]string{"status": "ok"})
+		send(w, map[string]any{"status": "ok", "demo": s.isDemo(), "database": s.db.dialect})
 		return
 	}
 	if r.Method == "POST" && p == "login" {
@@ -156,7 +163,15 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		read(r, &in)
 		u := st.user(in.ID)
 		if u == nil || !check(in.Password, u.Password) {
+			actor := "anonymous"
+			if u != nil {
+				actor = u.ID
+			}
+			s.security(actor, "login/denied", "session")
 			fail(401, "账号或密码不正确")
+		}
+		if e := s.security(u.ID, "login/success", "session"); e != nil {
+			fail(500, "无法保存登录审计")
 		}
 		tok := id() + id()
 		s.sessions[tok] = Session{u.ID, time.Now().Add(12 * time.Hour)}
@@ -176,7 +191,11 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 	if u == nil {
 		fail(401, "用户不存在")
 	}
+	actor = u.ID
 	if p == "logout" && r.Method == "POST" {
+		if e := s.security(u.ID, "logout/success", "session"); e != nil {
+			fail(500, "无法保存退出审计")
+		}
 		delete(s.sessions, c.Value)
 		http.SetCookie(w, &http.Cookie{Name: "session", Path: "/", MaxAge: -1})
 		send(w, map[string]bool{"ok": true})
@@ -223,6 +242,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, g := range st.Graphs {
 			if st.canReadGraph(u, &g) {
+				st.annotateProvenance(&g)
 				out.Graphs = append(out.Graphs, g)
 			}
 		}
@@ -252,13 +272,42 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if role(u, "ADMIN") {
-			out.Audit = st.Audit
+			out.Audit = append([]Audit{}, st.Audit...)
+			sec, e := s.securityLog()
+			if e != nil {
+				fail(500, "无法读取审计记录")
+			}
+			out.Audit = append(out.Audit, sec...)
+			sort.SliceStable(out.Audit, func(i, j int) bool { return out.Audit[i].At < out.Audit[j].At })
 		}
 		jobs, e := s.exportJobs(u)
 		if e != nil {
 			fail(500, "无法读取导出记录")
 		}
-		send(w, map[string]any{"me": u, "data": out, "jobs": jobs})
+		names := map[string]string{}
+		addName := func(id string) {
+			if a := st.user(id); a != nil {
+				names[id] = a.Name
+			}
+		}
+		for _, g := range out.Graphs {
+			addName(g.Owner)
+		}
+		for _, t := range out.Tasks {
+			addName(t.Owner)
+		}
+		for _, p := range out.Practices {
+			addName(p.Owner)
+		}
+		for _, d := range out.Documents {
+			for _, id := range d.Annotators {
+				addName(id)
+			}
+			for _, id := range d.Reviewers {
+				addName(id)
+			}
+		}
+		send(w, map[string]any{"me": u, "data": out, "jobs": jobs, "database": s.db.dialect, "demo": s.isDemo(), "names": names})
 		return
 	}
 	if p == "export/jobs" && r.Method == "GET" {
@@ -292,7 +341,10 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		require(st.canReadDoc(u, d), "无文书权限")
 		valid(len(d.OriginalFile) > 0, "没有原始文件")
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", "attachment; filename=original"+filepath.Ext(d.FileName))
+		if e := s.security(u.ID, "original/download", d.ID); e != nil {
+			fail(500, "无法保存原件下载审计")
+		}
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": d.FileName}))
 		w.Write(d.OriginalFile)
 		return
 	}
@@ -351,11 +403,13 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		require(role(u, "CREATOR") || role(u, "ADMIN"), "无指南配置权限")
 		var x Guide
 		read(r, &x)
-		valid(x.ID != "" && x.Name != "" && st.guide(x.ID) == nil, "版本标识需唯一")
-		for _, k := range []string{"SF", "GF", "SM", "GM"} {
-			valid(x.Tags[k] != "", "缺少核心标签")
+		valid(st.guide(x.ID) == nil, "版本标识需唯一")
+		if len(x.Definitions) == 0 {
+			x.Definitions = defaultDefinitions()
 		}
-		valid(len(x.Non) > 0 && len(x.Relations) == 5, "指南规则不完整")
+		if e := validateGuide(&x); e != nil {
+			fail(422, e.Error())
+		}
 		st.Guides = append(st.Guides, x)
 		result = x
 		resource = x.ID
@@ -366,7 +420,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			Roles              []string
 		}
 		read(r, &x)
-		valid(x.ID != "" && x.Name != "" && len(x.Password) >= 8 && st.user(x.ID) == nil, "账户信息无效或重复")
+		valid(accountID.MatchString(x.ID) && strings.TrimSpace(x.Name) != "" && len(x.Password) >= 8 && st.user(x.ID) == nil, "账号须为 1–64 位字母、数字、点、下划线或连字符；密码至少8字符")
 		for _, v := range x.Roles {
 			valid(contains([]string{"CREATOR", "ANNOTATOR", "ADJUDICATOR", "TEACHER", "STUDENT"}, v), "角色无效")
 		}
@@ -461,6 +515,39 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		st.Documents = append(st.Documents, d)
 		result = d
 		resource = d.ID
+	case "document/update":
+		var x struct{ ID, Title, CaseNo, Category string }
+		read(r, &x)
+		d := st.doc(x.ID)
+		require(d != nil && st.owner(u, st.task(d.Task)), "无文书管理权限")
+		valid(d.Final == "" && st.task(d.Task).Status != "SEALED" && strings.TrimSpace(x.Title) != "", "已发布或名称为空")
+		d.Title = x.Title
+		d.CaseNo = x.CaseNo
+		d.Category = x.Category
+		resource = d.ID
+	case "document/rework":
+		var x struct{ ID, Name string }
+		read(r, &x)
+		d := st.doc(x.ID)
+		require(d != nil && st.owner(u, st.task(d.Task)), "无重标权限")
+		valid(d.Final != "", "仅发布文书可新建重标任务")
+		src := st.graph(d.Final)
+		t := Task{ID: id(), Name: strings.TrimSpace(x.Name), Description: "重标来源：" + d.ID, Owner: u.ID, Guide: src.Guide, Status: "DRAFT", Created: now()}
+		if t.Name == "" {
+			t.Name = d.Title + " · 重标"
+		}
+		nd := *d
+		nd.ID = id()
+		nd.Task = t.ID
+		nd.Final = ""
+		nd.Annotators = []string{}
+		nd.Reviewers = []string{}
+		nd.Source = "重标：" + d.ID + " / " + src.ID
+		nd.Progress = nil
+		st.Tasks = append(st.Tasks, t)
+		st.Documents = append(st.Documents, nd)
+		result = nd
+		resource = nd.ID
 	case "document/confirm":
 		var x struct{ ID, Text string }
 		read(r, &x)
@@ -531,8 +618,8 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			a := st.user(v)
 			valid(a != nil && role(a, "ADJUDICATOR"), "裁定者角色无效")
 		}
-		d.Annotators = x.Annotators
-		d.Reviewers = x.Reviewers
+		d.Annotators = uniqueStrings(x.Annotators)
+		d.Reviewers = uniqueStrings(x.Reviewers)
 		resource = d.ID
 	case "graph/open":
 		var x struct{ Document, Space string }
@@ -572,6 +659,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if g.ID != "" {
+			st.annotateProvenance(&g)
 			st.Graphs = append(st.Graphs, g)
 			result = g
 			resource = g.ID
@@ -615,6 +703,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 				valid(d.Final == "", "该文书已发布")
 				g.Status = "FINAL"
 				d.Final = g.ID
+				st.annotateProvenance(g)
 			} else if g.Space == "standard" {
 				a := st.practice(g.Document)
 				g.Status = "FINAL"
@@ -760,14 +849,17 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			fail(422, e.Error())
 		}
-		result = j
-		resource = j.ID
+		mut = false
+		send(w, j)
+		return
 	case "export":
 		var x struct{ ID string }
 		read(r, &x)
 		g := st.graph(x.ID)
-		require(st.canReadGraph(u, g) && g.Status == "FINAL", "仅可导出获授权最终成果")
-		b, e := makeExport(g, st.guide(g.Guide))
+		require(st.canReadGraph(u, g) && g.Status == "FINAL" && g.Space == "review", "仅可导出获授权科研最终成果")
+		snap := *g
+		st.annotateProvenance(&snap)
+		b, e := makeExport(&snap, st.guide(g.Guide))
 		if e != nil {
 			fail(500, "导出失败")
 		}
@@ -788,6 +880,9 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			fail(422, e.Error())
 		}
+		if guide.ID == "v1.2" && len(guide.Definitions) == 0 {
+			guide.Definitions = defaultDefinitions()
+		}
 		existing := st.guide(guide.ID)
 		if existing != nil {
 			a, _ := json.Marshal(existing)
@@ -798,10 +893,21 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		t := Task{ID: id(), Name: "再导入论证成果", Description: "从不可变成果导入的隔离新任务", Owner: u.ID, Guide: guide.ID, Status: "ACTIVE", Created: now()}
 		d := Document{ID: id(), Task: t.ID, Title: "再导入文书", Original: g.Text, Text: g.Text, Source: "结构化成果：" + g.ID, Confirmed: true, Annotators: []string{u.ID}, Reviewers: []string{}}
-		require(role(u, "ANNOTATOR"), "再导入为个人工作草稿需要同时具备标注者角色")
+		if !role(u, "ANNOTATOR") {
+			d.Annotators = []string{}
+		}
 		ng := newGraph(d.ID, u.ID, "research", g.Text, guide.ID)
 		ng.Elements = copyElements(g.Elements)
 		ng.Source = g.ID
+		ng.Origins = []string{g.ID}
+		ng.TaskID = t.ID
+		ng.DocumentTitle = d.Title
+		d.TextHash = fmt.Sprintf("%x", sha256.Sum256([]byte(d.Text)))
+		if !role(u, "ANNOTATOR") {
+			ng.Space = "review"
+			ng.Status = "FINAL"
+			d.Final = ng.ID
+		}
 		st.Tasks = append(st.Tasks, t)
 		st.Documents = append(st.Documents, d)
 		st.Graphs = append(st.Graphs, ng)
@@ -836,10 +942,28 @@ func main() {
 	demo := flag.Bool("demo", false, "初始化演示数据")
 	worker := flag.Bool("worker", false, "仅运行独立导出执行进程")
 	external := flag.Bool("external-worker", false, "使用独立导出执行进程")
+	backupPath := flag.String("backup", "", "停服后备份数据库到指定文件")
+	restorePath := flag.String("restore", "", "从备份恢复到空数据库")
 	flag.Parse()
 	cfg := DBConfig{*driver, *dsn}
 	if dialectName(*driver) == "sqlite" && cfg.DSN == "" {
 		cfg.DSN = *db
+	}
+	if *backupPath != "" || *restorePath != "" {
+		if *backupPath != "" && *restorePath != "" {
+			log.Fatal("backup 与 restore 不可同时指定")
+		}
+		if *backupPath != "" {
+			if e := backupDatabase(cfg, *backupPath); e != nil {
+				log.Fatal(e)
+			}
+		} else {
+			if e := restoreDatabase(cfg, *restorePath); e != nil {
+				log.Fatal(e)
+			}
+		}
+		log.Println("完成")
+		return
 	}
 	if *worker {
 		d, e := connectDB(cfg)
@@ -877,4 +1001,35 @@ func envDefault(k, f string) string {
 		return v
 	}
 	return f
+}
+
+var accountID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+func uniqueStrings(a []string) []string {
+	r := []string{}
+	seen := map[string]bool{}
+	for _, v := range a {
+		if !seen[v] {
+			seen[v] = true
+			r = append(r, v)
+		}
+	}
+	return r
+}
+func (s *Server) isDemo() bool { return s.state.task("demo-task") != nil }
+func (s *Server) security(actor, action, resource string) error {
+	_, e := s.db.Exec("INSERT INTO security_events VALUES(?,?,?,?,?)", id(), now(), actor, action, resource)
+	return e
+}
+func (s *Server) securityLog() ([]Audit, error) {
+	out := []Audit{}
+	e := rowsEach(s.db, "SELECT at,actor_id,action,resource FROM security_events ORDER BY at,id", func(r *sql.Rows) error {
+		var a Audit
+		if e := r.Scan(&a.At, &a.Actor, &a.Action, &a.Resource); e != nil {
+			return e
+		}
+		out = append(out, a)
+		return nil
+	})
+	return out, e
 }

@@ -24,10 +24,10 @@ func parseFile(name, data string) (string, error) {
 	var text string
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".txt":
-		if !utf8.Valid(b) {
+		if !utf8.Valid(b) || bytes.ContainsRune(b, 0) {
 			return "", fmt.Errorf("请使用 UTF-8 文本")
 		}
-		text = string(b)
+		text = strings.TrimPrefix(string(b), "\uFEFF")
 	case ".docx":
 		z, e := zip.NewReader(bytes.NewReader(b), int64(len(b)))
 		if e != nil {
@@ -35,6 +35,9 @@ func parseFile(name, data string) (string, error) {
 		}
 		for _, f := range z.File {
 			if f.Name == "word/document.xml" {
+				if f.UncompressedSize64 > 16<<20 {
+					return "", fmt.Errorf("Word 文档解压后过大")
+				}
 				r, e := f.Open()
 				if e != nil {
 					return "", e
@@ -72,6 +75,9 @@ func parseFile(name, data string) (string, error) {
 			}
 		}
 	case ".pdf":
+		if !bytes.HasPrefix(b, []byte("%PDF-")) {
+			return "", fmt.Errorf("PDF 文件签名无效")
+		}
 		r, e := pdf.NewReader(bytes.NewReader(b), int64(len(b)))
 		if e != nil {
 			return "", fmt.Errorf("PDF 解析失败：%v", e)
@@ -148,6 +154,12 @@ func makeExport(g *Graph, guide *Guide) ([]byte, error) {
 		return nil, e
 	}
 	if e = put("annotation.json", data); e != nil {
+		return nil, e
+	}
+	if e = put("guideline.json", []byte(asJSON(guide))); e != nil {
+		return nil, e
+	}
+	if e = put("manifest.json", []byte(asJSON(map[string]any{"schema": "legalstudio/v1", "taskId": g.TaskID, "documentId": g.Document, "documentTitle": g.DocumentTitle, "graphId": g.ID, "guideVersion": g.Guide, "adjudicator": g.Owner, "candidateIds": g.Candidates, "adoptedOrigins": g.Origins, "source": g.Source, "formats": []string{"json", "xlsx", "png", "jpg", "svg"}, "exportedAt": now()}))); e != nil {
 		return nil, e
 	}
 	es, labels := numbered(g)
@@ -229,6 +241,9 @@ func readBundle(data string) (*Graph, *Guide, error) {
 	}
 	if v.Schema != "legalstudio/v1" || v.Graph.Status != "FINAL" || v.Guide.ID == "" || v.Graph.Guide != v.Guide.ID || v.TextDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(v.Graph.Text))) {
 		return nil, nil, fmt.Errorf("成果版本、指南或文本摘要不一致")
+	}
+	if e = validateGuide(&v.Guide); e != nil {
+		return nil, nil, e
 	}
 	if e = validate(&v.Graph, &v.Guide, true); e != nil {
 		return nil, nil, e
