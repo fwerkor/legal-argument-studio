@@ -11,7 +11,7 @@
 | 并发基线 | 100 个预置会话、20 个并发保存请求、5,580 字符文本，SQLite 本地服务端 P95 约 474ms；非完整端到端压测 |
 | Chromium | 实际走查原文选区、提交、候选采用、裁定、子图导航、个人对照、异步导出下载，无页面 JS 异常 |
 | Windows 构建 | GOOS=windows GOARCH=amd64 CGO_ENABLED=0 编译通过 |
-| GitHub Actions | 首次三数据库 CI 通过；新增浏览器矩阵和扩展测试随最新提交执行 |
+| GitHub Actions | 三数据库 CI 与扩展后端测试通过；浏览器 CI 安装阶段因 Ubuntu 26.04 与 Playwright 版本不兼容失败，已固定浏览器任务使用 Ubuntu 24.04，待 CI 复验 |
 
 ## 尚待最终验收
 
