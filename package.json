@@ -1,0 +1,1 @@
+{"name":"legal-argument-studio-defense","private":true,"scripts":{"slides":"marp docs/defense.md --html --allow-local-files --pptx -o docs/defense.pptx","slides:preview":"marp docs/defense.md --html --allow-local-files -o docs/defense.html"},"devDependencies":{"@marp-team/marp-cli":"^4.2.3"}}

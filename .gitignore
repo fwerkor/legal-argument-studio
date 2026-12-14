@@ -1,0 +1,14 @@
+/data/
+*.exe
+/legalstudio
+/node_modules/
+/dist/
+/docs/defense-preview.pptx
+/docs/defense.pptx
+/docs/defense.html
+.env
+.env.local
+*.db
+*.db-wal
+*.db-shm
+*.db.bak
